@@ -1,0 +1,17 @@
+# 170tune persistent profile template for NVIDIA CMP 170HX (GA100, 64 GB HBM2e)
+# Copy to: /var/lib/170tune/persist/<YOUR_CARD_SERIAL>.conf
+# IMPORTANT: Always qualify your specific card first with:
+#   sudo 170tune snapshot-stock
+#   sudo 170tune mclk-gate 70 4
+#   sudo 170tune gate 200 1695 4
+#
+# Verified operating point on reference CMP 170HX:
+#   NDIV=70   -> 1890 MHz HBM2e (1857.9 GB/s mem_probe, +9.24% vs stock 1700.8 GB/s)
+#   OFFSET=200 -> +200 MHz VF curve shift (lower Vcore at 1665-1680 MHz effective)
+#   CLK=1695  -> SM clock lock ceiling (249.5 W under 250 W PL)
+OC_SERIAL=<YOUR_CARD_SERIAL>
+NDIV=70
+OFFSET=200
+CLK=1695
+TIMINGS=""
+HBM_FORCED=1

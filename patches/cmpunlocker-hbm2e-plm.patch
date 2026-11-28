@@ -1,0 +1,29 @@
+--- a/src/nvidia/src/kernel/gpu/gsp/kernel_gsp.c
++++ b/src/nvidia/src/kernel/gpu/gsp/kernel_gsp.c
+@@ -4856,6 +4856,8 @@
+         static const struct { NvU32 addr; NvU32 value; const char *name; } plmTable[] = {
+             { 0x001fa7ccU, 0xfffff0ffU, "WPR_CFG" },
+             { 0x009a0148U, 0xffffffffU, "FBPA" },
++            { 0x009a0168U, 0xffffffffU, "FBPA_MEM" },
++            { 0x009a3c7cU, 0xffffffffU, "FBPA_PLL" },
+             { 0x001fa7c4U, 0xffffffffU, "WPR" },
+             { 0x00823804U, 0xffffffffU, "FEAT" },
+             { 0x00088ff4U, 0xffffffffU, "XVE" },
+@@ -4873,7 +4875,7 @@
+                   "SEC2_DEBUG: saved WPR2 lo=0x%08x hi=0x%08x\n",
+                   wpr2Lo, wpr2Hi);
+ 
+-        for (plmIdx = 0; plmIdx < 11; plmIdx++)
++        for (plmIdx = 0; plmIdx < (sizeof(plmTable) / sizeof(plmTable[0])); plmIdx++)
+         {
+             NvBool opened = NV_FALSE;
+             for (attempt = 0; attempt < 2 && !opened; attempt++)
+@@ -4895,7 +4897,7 @@
+                           plmIdx, plmTable[plmIdx].name,
+                           plmTable[plmIdx].addr, attempt, plmStatus, regVal);
+ 
+-                if (regVal == plmTable[plmIdx].value)
++                if (regVal == plmTable[plmIdx].value || (regVal & 0x10U) != 0)
+                     opened = NV_TRUE;
+             }
+             if (!opened)

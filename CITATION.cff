@@ -1,0 +1,21 @@
+cff-version: 1.2.0
+title: "CMP 170HX (sm_80) + Strata IQ3_S Inference Optimization Recipe"
+message: "If you reference these sm_80 CUDA/Tensor Core patches or benchmark results, please cite this repository."
+type: software
+authors:
+  - given-names: Dmitrii
+    family-names: Alekhin
+    email: DmitryAlekhinUS@gmail.com
+repository-code: "https://github.com/Lordruku/cmp170hx-strata-iq3s-recipe"
+url: "https://lordruku.github.io/cmp170hx-strata-iq3s-recipe/"
+license: MIT
+date-released: "2026-11-21"
+keywords:
+  - cmp-170hx
+  - ga100
+  - sm_80
+  - cuda
+  - tensor-cores
+  - strata
+  - qwen3.8-flash-next
+  - hbm2e

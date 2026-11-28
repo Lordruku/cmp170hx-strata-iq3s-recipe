@@ -1,0 +1,1192 @@
+--- a/engine/src/kernels/cuda/iq_kernels.cu
++++ b/engine/src/kernels/cuda/iq_kernels.cu
+@@ -2950,6 +2950,1109 @@
+     }
+ }
+ 
++
++
++template<int NC, bool USE_STAGED_X>
++__device__ __forceinline__ void sm80_dot2_iq3s_step(const uint8_t* ra, const uint8_t* rb,
++                                                    const block_q8_1* x, const int (&off)[NC],
++                                                    const int4* __restrict__ s_u, const float* __restrict__ s_ds,
++                                                    const uint32_t* __restrict__ sgrid,
++                                                    int k, float (&sa)[NC], float (&sb)[NC]) {
++    const int kbx = k >> 3, iqs = (k & 7) << 1;
++    const block_iq3_s* bqa = (const block_iq3_s*) ra + kbx;
++    const block_iq3_s* bqb = (const block_iq3_s*) rb + kbx;
++
++    const uint32_t qsa0 = (uint32_t) get_int_b2(bqa->qs, iqs + 0), qsa1 = (uint32_t) get_int_b2(bqa->qs, iqs + 1);
++    const uint32_t qsb0 = (uint32_t) get_int_b2(bqb->qs, iqs + 0), qsb1 = (uint32_t) get_int_b2(bqb->qs, iqs + 1);
++    const uint32_t qha = bqa->qh[iqs >> 1];
++    const uint32_t qhb = bqb->qh[iqs >> 1];
++    const uint32_t sga_32 = (uint32_t) get_int_b2(bqa->signs, iqs >> 1);
++    const uint32_t sgb_32 = (uint32_t) get_int_b2(bqb->signs, iqs >> 1);
++    const int lsa = 1 + 2 * ((bqa->scales[iqs >> 2] >> ((iqs << 1) & 0x04)) & 0x0F);
++    const int lsb = 1 + 2 * ((bqb->scales[iqs >> 2] >> ((iqs << 1) & 0x04)) & 0x0F);
++    const float dwa = __half2float(bqa->d);
++    const float dwb = __half2float(bqb->d);
++
++    int sumi_a[NC], sumi_b[NC];
++#pragma unroll
++    for (int c = 0; c < NC; ++c) { sumi_a[c] = 0; sumi_b[c] = 0; }
++
++#pragma unroll
++    for (int l0 = 0; l0 < 8; l0 += 2) {
++        const uint32_t qa_w = (l0 < 4) ? qsa0 : qsa1;
++        const uint32_t qb_w = (l0 < 4) ? qsb0 : qsb1;
++        const int sh8 = (l0 & 2) * 8;
++        int ga0, ga1, gb0, gb1;
++        {
++            const uint32_t q0 = (qa_w >> sh8) & 0xFFu, q1 = (qa_w >> (sh8 + 8)) & 0xFFu;
++            const uint32_t gp0 = sgrid[q0 | ((qha << (8 - l0)) & 0x100u)];
++            const uint32_t gp1 = sgrid[q1 | ((qha << (7 - l0)) & 0x100u)];
++            const uint32_t sb0 = (sga_32 >> ((l0 >> 1) * 8)) & 0xFFu;
++            const int sn0 = __vcmpne4(((sb0 & 0x03u) << 7) | ((sb0 & 0x0Cu) << 21), 0);
++            const int sn1 = __vcmpne4(((sb0 & 0x30u) << 3) | ((sb0 & 0xC0u) << 17), 0);
++            ga0 = __vsub4((int) gp0 ^ sn0, sn0);
++            ga1 = __vsub4((int) gp1 ^ sn1, sn1);
++        }
++        {
++            const uint32_t q0 = (qb_w >> sh8) & 0xFFu, q1 = (qb_w >> (sh8 + 8)) & 0xFFu;
++            const uint32_t gp0 = sgrid[q0 | ((qhb << (8 - l0)) & 0x100u)];
++            const uint32_t gp1 = sgrid[q1 | ((qhb << (7 - l0)) & 0x100u)];
++            const uint32_t sb0 = (sgb_32 >> ((l0 >> 1) * 8)) & 0xFFu;
++            const int sn0 = __vcmpne4(((sb0 & 0x03u) << 7) | ((sb0 & 0x0Cu) << 21), 0);
++            const int sn1 = __vcmpne4(((sb0 & 0x30u) << 3) | ((sb0 & 0xC0u) << 17), 0);
++            gb0 = __vsub4((int) gp0 ^ sn0, sn0);
++            gb1 = __vsub4((int) gp1 ^ sn1, sn1);
++        }
++#pragma unroll
++        for (int c = 0; c < NC; ++c) {
++            int u0, u1;
++            if constexpr (USE_STAGED_X) {
++                const int2 p2 = reinterpret_cast<const int2*>(&s_u[(c * 2 + (l0 >> 2)) * ED_XB + k])[ (l0 >> 1) & 1 ];
++                u0 = p2.x; u1 = p2.y;
++            } else {
++                const block_q8_1* bc = x + off[c] + k;
++                u0 = get_int_b4(bc->qs, l0 + 0);
++                u1 = get_int_b4(bc->qs, l0 + 1);
++            }
++            sumi_a[c] = ggml_cuda_dp4a(ga0, u0, sumi_a[c]);
++            sumi_a[c] = ggml_cuda_dp4a(ga1, u1, sumi_a[c]);
++            sumi_b[c] = ggml_cuda_dp4a(gb0, u0, sumi_b[c]);
++            sumi_b[c] = ggml_cuda_dp4a(gb1, u1, sumi_b[c]);
++        }
++    }
++#pragma unroll
++    for (int c = 0; c < NC; ++c) {
++        const float d8 = USE_STAGED_X ? s_ds[c * ED_XB + k] : __low2float(x[off[c] + k].ds);
++        sa[c] += (dwa * d8) * (sumi_a[c] * lsa);
++        sb[c] += (dwb * d8) * (sumi_b[c] * lsb);
++    }
++}
++
++template<int NC, bool USE_STAGED_X>
++__device__ __forceinline__ void sm80_row_dot2_iq3s_sub16(const uint8_t* ra, const uint8_t* rb,
++                                                         const block_q8_1* x, const int (&off)[NC],
++                                                         const int4* __restrict__ s_u, const float* __restrict__ s_ds,
++                                                         const uint32_t* __restrict__ sgrid,
++                                                         int t, float (&sa)[NC], float (&sb)[NC]) {
++#pragma unroll
++    for (int c = 0; c < NC; ++c) { sa[c] = 0.0f; sb[c] = 0.0f; }
++    for (int k = t; k < 80; k += 32) {
++        sm80_dot2_iq3s_step<NC, USE_STAGED_X>(ra, rb, x, off, s_u, s_ds, sgrid, k, sa, sb);
++    }
++    float a16[NC], b16[NC];
++#pragma unroll
++    for (int c = 0; c < NC; ++c) { a16[c] = 0.0f; b16[c] = 0.0f; }
++    for (int k = t + 16; k < 64; k += 32) {
++        sm80_dot2_iq3s_step<NC, USE_STAGED_X>(ra, rb, x, off, s_u, s_ds, sgrid, k, a16, b16);
++    }
++#pragma unroll
++    for (int c = 0; c < NC; ++c) {
++        sa[c] = __fadd_rn(sa[c], a16[c]);
++        sb[c] = __fadd_rn(sb[c], b16[c]);
++#pragma unroll
++        for (int o = 8; o > 0; o >>= 1) {
++            sa[c] += __shfl_xor_sync(0xffffffffu, sa[c], o);
++            sb[c] += __shfl_xor_sync(0xffffffffu, sb[c], o);
++        }
++    }
++}
++
++// STRATA_SM80_GU_FAST=1 (USE_STAGED_X=true, 512 threads) and =2 (USE_STAGED_X=false, 512 threads, 2.5 KB smem)
++template<bool USE_STAGED_X>
++__global__ void __launch_bounds__(512, 2) sm80_gu_swiglu_iq3s_fast512_kernel(const unsigned long long* __restrict__ grp_ptr,
++                                                                             const int32_t* __restrict__ grp_start,
++                                                                             const int32_t* __restrict__ n_groups,
++                                                                             const int32_t* __restrict__ ent_tok,
++                                                                             const block_q8_1* __restrict__ xq,
++                                                                             NativeExpertLayout L,
++                                                                             block_q8_1* __restrict__ hq) {
++    const int ng = *n_groups;
++    if ((int) blockIdx.y >= ng) return;
++    __shared__ uint32_t sgrid[512];
++    STRATA_SHARED_ALIGN16(int4, s_u, USE_STAGED_X ? (ED_NC * 2 * ED_XB) : 1);
++    __shared__ float s_ds[USE_STAGED_X ? (ED_NC * ED_XB) : 1];
++    __shared__ float sh[GRP_NC][32];
++    const int tid = threadIdx.x;
++    sgrid[tid] = iq3s_grid[tid];
++    if constexpr (!USE_STAGED_X) __syncthreads();
++    const int tid0 = tid & 255, half = tid >> 8;
++    const int sw = tid >> 4, t = tid & 15, warp = tid >> 5, lane = tid & 31;
++    const int r = blockIdx.x * 32 + sw;
++    const size_t g_off = (size_t) r * L.gu_row, u_off = L.up_off + (size_t) r * L.gu_row;
++    const int dummy_off[4] = {0, 0, 0, 0};
++    for (int g = blockIdx.y; g < ng; g += gridDim.y) {
++        const uint8_t* blob = (const uint8_t*) grp_ptr[g];
++        const uint8_t* ra = blob + g_off;
++        const uint8_t* rb = blob + u_off;
++        const float sg = L.tail_off ? ((const float*) (blob + L.tail_off))[0] : 1.0f;
++        const float su = L.tail_off ? ((const float*) (blob + L.tail_off))[1] : 1.0f;
++        const int e0 = grp_start[g], e1 = grp_start[g + 1];
++        for (int e = e0; e < e1; e += GRP_NC) {
++            const int n = min(GRP_NC, e1 - e);
++            if constexpr (USE_STAGED_X) {
++                for (int c = half; c < n; c += 2) {
++                    ed_stage_entry<ED_XB, true>(s_u, s_ds, c, xq + (size_t) ent_tok[e + c] * ED_XB, tid0);
++                }
++                __syncthreads();
++            }
++            float gv[GRP_NC], uv[GRP_NC];
++            if (n == 1) {
++                const int off1[1] = { USE_STAGED_X ? 0 : ent_tok[e] * 80 };
++                float a1[1], b1[1];
++                sm80_row_dot2_iq3s_sub16<1, USE_STAGED_X>(ra, rb, xq, off1, s_u, s_ds, sgrid, t, a1, b1);
++                gv[0] = a1[0]; uv[0] = b1[0];
++            } else if (n == 2) {
++                const int off2[2] = { USE_STAGED_X ? 0 : ent_tok[e] * 80, USE_STAGED_X ? 0 : ent_tok[e + 1] * 80 };
++                float a2[2], b2[2];
++                sm80_row_dot2_iq3s_sub16<2, USE_STAGED_X>(ra, rb, xq, off2, s_u, s_ds, sgrid, t, a2, b2);
++#pragma unroll
++                for (int c = 0; c < 2; ++c) { gv[c] = a2[c]; uv[c] = b2[c]; }
++            } else if (n == 3) {
++                const int off3[3] = { USE_STAGED_X ? 0 : ent_tok[e] * 80, USE_STAGED_X ? 0 : ent_tok[e + 1] * 80, USE_STAGED_X ? 0 : ent_tok[e + 2] * 80 };
++                float a3[3], b3[3];
++                sm80_row_dot2_iq3s_sub16<3, USE_STAGED_X>(ra, rb, xq, off3, s_u, s_ds, sgrid, t, a3, b3);
++#pragma unroll
++                for (int c = 0; c < 3; ++c) { gv[c] = a3[c]; uv[c] = b3[c]; }
++            } else {
++                const int off4[4] = { USE_STAGED_X ? 0 : ent_tok[e] * 80, USE_STAGED_X ? 0 : ent_tok[e + 1] * 80, USE_STAGED_X ? 0 : ent_tok[e + 2] * 80, USE_STAGED_X ? 0 : ent_tok[e + 3] * 80 };
++                float a4[4], b4[4];
++                sm80_row_dot2_iq3s_sub16<4, USE_STAGED_X>(ra, rb, xq, off4, s_u, s_ds, sgrid, t, a4, b4);
++#pragma unroll
++                for (int c = 0; c < 4; ++c) { gv[c] = a4[c]; uv[c] = b4[c]; }
++            }
++            (void) dummy_off;
++#pragma unroll
++            for (int c = 0; c < GRP_NC; ++c) {
++                if (c < n && t == c) {
++                    const float gg = gv[c] * sg, uu = uv[c] * su;
++                    sh[c][sw] = __fmul_rn(gg / (1.0f + __expf(-gg)), uu);
++                }
++            }
++            __syncthreads();
++            if (warp < n) q8_1_store(sh[warp][lane], hq, (long long) (e + warp) * L.n_ff + (long long) blockIdx.x * 32 + lane);
++            __syncthreads();
++        }
++    }
++}
++
++
++// ---- STRATA_SM80_GU_FAST=4: extend paired fast512 kernel to IQ3_XXS (TG=18, 17 layers) and IQ2_S (TG=22, 20 layers) ----
++template<int NC>
++__device__ __forceinline__ void sm80_dot2_iq3xxs_step(const uint8_t* ra, const uint8_t* rb,
++                                                      const block_q8_1* x, const int (&off)[NC],
++                                                      const uint32_t* __restrict__ sgrid,
++                                                      int k, float (&sa)[NC], float (&sb)[NC]) {
++    const int kbx = k >> 3, iqs = (k & 7) << 1;
++    const block_iq3_xxs* bqa = (const block_iq3_xxs*) ra + kbx;
++    const block_iq3_xxs* bqb = (const block_iq3_xxs*) rb + kbx;
++
++    const uint32_t qsa0 = (uint32_t) get_int_b2(bqa->qs, iqs + 0), qsa1 = (uint32_t) get_int_b2(bqa->qs, iqs + 1);
++    const uint32_t qsb0 = (uint32_t) get_int_b2(bqb->qs, iqs + 0), qsb1 = (uint32_t) get_int_b2(bqb->qs, iqs + 1);
++    const uint32_t auxa = (uint32_t) get_int_b2(bqa->qs, QK_K / 16 + (iqs >> 1));
++    const uint32_t auxb = (uint32_t) get_int_b2(bqb->qs, QK_K / 16 + (iqs >> 1));
++    const int lsa = (int) (auxa >> 28);
++    const int lsb = (int) (auxb >> 28);
++    const float dwa = __half2float(bqa->d);
++    const float dwb = __half2float(bqb->d);
++
++    int sumi_a[NC], sumi_b[NC];
++#pragma unroll
++    for (int c = 0; c < NC; ++c) { sumi_a[c] = 0; sumi_b[c] = 0; }
++
++#pragma unroll
++    for (int l0 = 0; l0 < 8; l0 += 2) {
++        const uint32_t qa_w = (l0 < 4) ? qsa0 : qsa1;
++        const uint32_t qb_w = (l0 < 4) ? qsb0 : qsb1;
++        const int sh8 = (l0 & 2) * 8;
++        int ga0, ga1, gb0, gb1;
++        {
++            const uint32_t gp0 = sgrid[(qa_w >> sh8) & 0xFFu];
++            const uint32_t gp1 = sgrid[(qa_w >> (sh8 + 8)) & 0xFFu];
++            const uint32_t signs = unpack_ksigns(auxa >> (7 * l0 / 2));
++            const int sn0 = __vcmpne4(signs & 0x08040201u, 0);
++            const int sn1 = __vcmpne4(signs & 0x80402010u, 0);
++            ga0 = __vsub4((int) gp0 ^ sn0, sn0);
++            ga1 = __vsub4((int) gp1 ^ sn1, sn1);
++        }
++        {
++            const uint32_t gp0 = sgrid[(qb_w >> sh8) & 0xFFu];
++            const uint32_t gp1 = sgrid[(qb_w >> (sh8 + 8)) & 0xFFu];
++            const uint32_t signs = unpack_ksigns(auxb >> (7 * l0 / 2));
++            const int sn0 = __vcmpne4(signs & 0x08040201u, 0);
++            const int sn1 = __vcmpne4(signs & 0x80402010u, 0);
++            gb0 = __vsub4((int) gp0 ^ sn0, sn0);
++            gb1 = __vsub4((int) gp1 ^ sn1, sn1);
++        }
++#pragma unroll
++        for (int c = 0; c < NC; ++c) {
++            const block_q8_1* bc = x + off[c] + k;
++            const int u0 = get_int_b4(bc->qs, l0 + 0);
++            const int u1 = get_int_b4(bc->qs, l0 + 1);
++            sumi_a[c] = ggml_cuda_dp4a(ga0, u0, sumi_a[c]);
++            sumi_a[c] = ggml_cuda_dp4a(ga1, u1, sumi_a[c]);
++            sumi_b[c] = ggml_cuda_dp4a(gb0, u0, sumi_b[c]);
++            sumi_b[c] = ggml_cuda_dp4a(gb1, u1, sumi_b[c]);
++        }
++    }
++#pragma unroll
++    for (int c = 0; c < NC; ++c) {
++        const float d8 = __low2float(x[off[c] + k].ds);
++        const int sia = (lsa * sumi_a[c] + sumi_a[c] / 2) / 2;
++        const int sib = (lsb * sumi_b[c] + sumi_b[c] / 2) / 2;
++        sa[c] += (dwa * d8) * sia;
++        sb[c] += (dwb * d8) * sib;
++    }
++}
++
++template<int NC>
++__device__ __forceinline__ void sm80_row_dot2_iq3xxs_sub16(const uint8_t* ra, const uint8_t* rb,
++                                                           const block_q8_1* x, const int (&off)[NC],
++                                                           const uint32_t* __restrict__ sgrid,
++                                                           int t, float (&sa)[NC], float (&sb)[NC]) {
++#pragma unroll
++    for (int c = 0; c < NC; ++c) { sa[c] = 0.0f; sb[c] = 0.0f; }
++    for (int k = t; k < 80; k += 32) sm80_dot2_iq3xxs_step<NC>(ra, rb, x, off, sgrid, k, sa, sb);
++    float a16[NC], b16[NC];
++#pragma unroll
++    for (int c = 0; c < NC; ++c) { a16[c] = 0.0f; b16[c] = 0.0f; }
++    for (int k = t + 16; k < 64; k += 32) sm80_dot2_iq3xxs_step<NC>(ra, rb, x, off, sgrid, k, a16, b16);
++#pragma unroll
++    for (int c = 0; c < NC; ++c) {
++        sa[c] = __fadd_rn(sa[c], a16[c]);
++        sb[c] = __fadd_rn(sb[c], b16[c]);
++#pragma unroll
++        for (int o = 8; o > 0; o >>= 1) {
++            sa[c] += __shfl_xor_sync(0xffffffffu, sa[c], o);
++            sb[c] += __shfl_xor_sync(0xffffffffu, sb[c], o);
++        }
++    }
++}
++
++__global__ void __launch_bounds__(512, 2) sm80_gu_swiglu_iq3xxs_fast512_kernel(
++    const unsigned long long* __restrict__ grp_ptr, const int32_t* __restrict__ grp_start,
++    const int32_t* __restrict__ n_groups, const int32_t* __restrict__ ent_tok,
++    const block_q8_1* __restrict__ xq, NativeExpertLayout L, block_q8_1* __restrict__ hq) {
++    const int ng = *n_groups;
++    if ((int) blockIdx.y >= ng) return;
++    __shared__ uint32_t sgrid[256];
++    __shared__ float sh[GRP_NC][32];
++    const int tid = threadIdx.x;
++    if (tid < 256) sgrid[tid] = iq3xxs_grid[tid];
++    __syncthreads();
++    const int sw = tid >> 4, t = tid & 15, warp = tid >> 5, lane = tid & 31;
++    const int r = blockIdx.x * 32 + sw;
++    const size_t g_off = (size_t) r * L.gu_row, u_off = L.up_off + (size_t) r * L.gu_row;
++    for (int g = blockIdx.y; g < ng; g += gridDim.y) {
++        const uint8_t* blob = (const uint8_t*) grp_ptr[g];
++        const uint8_t* ra = blob + g_off;
++        const uint8_t* rb = blob + u_off;
++        const float sg = L.tail_off ? ((const float*) (blob + L.tail_off))[0] : 1.0f;
++        const float su = L.tail_off ? ((const float*) (blob + L.tail_off))[1] : 1.0f;
++        const int e0 = grp_start[g], e1 = grp_start[g + 1];
++        for (int e = e0; e < e1; e += GRP_NC) {
++            const int n = min(GRP_NC, e1 - e);
++            float gv[GRP_NC], uv[GRP_NC];
++            if (n == 1) {
++                const int off1[1] = { ent_tok[e] * 80 };
++                float a1[1], b1[1];
++                sm80_row_dot2_iq3xxs_sub16<1>(ra, rb, xq, off1, sgrid, t, a1, b1);
++                gv[0] = a1[0]; uv[0] = b1[0];
++            } else if (n == 2) {
++                const int off2[2] = { ent_tok[e] * 80, ent_tok[e + 1] * 80 };
++                float a2[2], b2[2];
++                sm80_row_dot2_iq3xxs_sub16<2>(ra, rb, xq, off2, sgrid, t, a2, b2);
++#pragma unroll
++                for (int c = 0; c < 2; ++c) { gv[c] = a2[c]; uv[c] = b2[c]; }
++            } else if (n == 3) {
++                const int off3[3] = { ent_tok[e] * 80, ent_tok[e + 1] * 80, ent_tok[e + 2] * 80 };
++                float a3[3], b3[3];
++                sm80_row_dot2_iq3xxs_sub16<3>(ra, rb, xq, off3, sgrid, t, a3, b3);
++#pragma unroll
++                for (int c = 0; c < 3; ++c) { gv[c] = a3[c]; uv[c] = b3[c]; }
++            } else {
++                const int off4[4] = { ent_tok[e] * 80, ent_tok[e + 1] * 80, ent_tok[e + 2] * 80, ent_tok[e + 3] * 80 };
++                float a4[4], b4[4];
++                sm80_row_dot2_iq3xxs_sub16<4>(ra, rb, xq, off4, sgrid, t, a4, b4);
++#pragma unroll
++                for (int c = 0; c < 4; ++c) { gv[c] = a4[c]; uv[c] = b4[c]; }
++            }
++#pragma unroll
++            for (int c = 0; c < GRP_NC; ++c) {
++                if (c < n && t == c) {
++                    const float gg = gv[c] * sg, uu = uv[c] * su;
++                    sh[c][sw] = __fmul_rn(gg / (1.0f + __expf(-gg)), uu);
++                }
++            }
++            __syncthreads();
++            if (warp < n) q8_1_store(sh[warp][lane], hq, (long long) (e + warp) * L.n_ff + (long long) blockIdx.x * 32 + lane);
++            __syncthreads();
++        }
++    }
++}
++
++template<int NC>
++__device__ __forceinline__ void sm80_dot2_iq2s_step(const uint8_t* ra, const uint8_t* rb,
++                                                    const block_q8_1* x, const int (&off)[NC],
++                                                    const uint2* __restrict__ sgrid2,
++                                                    int k, float (&sa)[NC], float (&sb)[NC]) {
++    const int kbx = k >> 3, iqs_h = (k & 7);
++    const block_iq2_s* bqa = (const block_iq2_s*) ra + kbx;
++    const block_iq2_s* bqb = (const block_iq2_s*) rb + kbx;
++
++    const uint32_t qsa = (uint32_t) get_int_b2(bqa->qs, iqs_h);
++    const uint32_t qsb = (uint32_t) get_int_b2(bqb->qs, iqs_h);
++    const uint32_t qha = (uint32_t) bqa->qh[iqs_h];
++    const uint32_t qhb = (uint32_t) bqb->qh[iqs_h];
++    const uint32_t sga = (uint32_t) get_int_b2(bqa->qs, QK_K / 32 + iqs_h);
++    const uint32_t sgb = (uint32_t) get_int_b2(bqb->qs, QK_K / 32 + iqs_h);
++    const uint8_t sca = bqa->scales[iqs_h], scb = bqb->scales[iqs_h];
++    const int lsa0 = sca & 0x0F, lsa1 = sca >> 4;
++    const int lsb0 = scb & 0x0F, lsb1 = scb >> 4;
++    const float dwa = __half2float(bqa->d);
++    const float dwb = __half2float(bqb->d);
++
++    int sumi_a0[NC], sumi_a1[NC], sumi_b0[NC], sumi_b1[NC];
++#pragma unroll
++    for (int c = 0; c < NC; ++c) { sumi_a0[c] = 0; sumi_a1[c] = 0; sumi_b0[c] = 0; sumi_b1[c] = 0; }
++
++#pragma unroll
++    for (int l0 = 0; l0 < 8; l0 += 2) {
++        const int sh = (l0 >> 1) * 8;
++        int ga0, ga1, gb0, gb1;
++        {
++            const uint32_t q0 = (qsa >> sh) & 0xFFu;
++            const uint2 gp = sgrid2[q0 | ((qha << (8 - l0)) & 0x300u)];
++            const uint32_t sb0 = (sga >> sh) & 0xFFu;
++            const int sn0 = __vcmpne4(((sb0 & 0x03u) << 7) | ((sb0 & 0x0Cu) << 21), 0);
++            const int sn1 = __vcmpne4(((sb0 & 0x30u) << 3) | ((sb0 & 0xC0u) << 17), 0);
++            ga0 = __vsub4((int) gp.x ^ sn0, sn0);
++            ga1 = __vsub4((int) gp.y ^ sn1, sn1);
++        }
++        {
++            const uint32_t q0 = (qsb >> sh) & 0xFFu;
++            const uint2 gp = sgrid2[q0 | ((qhb << (8 - l0)) & 0x300u)];
++            const uint32_t sb0 = (sgb >> sh) & 0xFFu;
++            const int sn0 = __vcmpne4(((sb0 & 0x03u) << 7) | ((sb0 & 0x0Cu) << 21), 0);
++            const int sn1 = __vcmpne4(((sb0 & 0x30u) << 3) | ((sb0 & 0xC0u) << 17), 0);
++            gb0 = __vsub4((int) gp.x ^ sn0, sn0);
++            gb1 = __vsub4((int) gp.y ^ sn1, sn1);
++        }
++#pragma unroll
++        for (int c = 0; c < NC; ++c) {
++            const block_q8_1* bc = x + off[c] + k;
++            const int u0 = get_int_b4(bc->qs, l0 + 0);
++            const int u1 = get_int_b4(bc->qs, l0 + 1);
++            if (l0 < 4) {
++                sumi_a0[c] = ggml_cuda_dp4a(ga0, u0, sumi_a0[c]);
++                sumi_a0[c] = ggml_cuda_dp4a(ga1, u1, sumi_a0[c]);
++                sumi_b0[c] = ggml_cuda_dp4a(gb0, u0, sumi_b0[c]);
++                sumi_b0[c] = ggml_cuda_dp4a(gb1, u1, sumi_b0[c]);
++            } else {
++                sumi_a1[c] = ggml_cuda_dp4a(ga0, u0, sumi_a1[c]);
++                sumi_a1[c] = ggml_cuda_dp4a(ga1, u1, sumi_a1[c]);
++                sumi_b1[c] = ggml_cuda_dp4a(gb0, u0, sumi_b1[c]);
++                sumi_b1[c] = ggml_cuda_dp4a(gb1, u1, sumi_b1[c]);
++            }
++        }
++    }
++#pragma unroll
++    for (int c = 0; c < NC; ++c) {
++        const float d8 = __low2float(x[off[c] + k].ds);
++        const int sia = (sumi_a0[c] * lsa0 + sumi_a1[c] * lsa1 + (sumi_a0[c] + sumi_a1[c]) / 2) / 4;
++        const int sib = (sumi_b0[c] * lsb0 + sumi_b1[c] * lsb1 + (sumi_b0[c] + sumi_b1[c]) / 2) / 4;
++        sa[c] += (dwa * d8) * sia;
++        sb[c] += (dwb * d8) * sib;
++    }
++}
++
++template<int NC>
++__device__ __forceinline__ void sm80_row_dot2_iq2s_sub16(const uint8_t* ra, const uint8_t* rb,
++                                                         const block_q8_1* x, const int (&off)[NC],
++                                                         const uint2* __restrict__ sgrid2,
++                                                         int t, float (&sa)[NC], float (&sb)[NC]) {
++#pragma unroll
++    for (int c = 0; c < NC; ++c) { sa[c] = 0.0f; sb[c] = 0.0f; }
++    for (int k = t; k < 80; k += 32) sm80_dot2_iq2s_step<NC>(ra, rb, x, off, sgrid2, k, sa, sb);
++    float a16[NC], b16[NC];
++#pragma unroll
++    for (int c = 0; c < NC; ++c) { a16[c] = 0.0f; b16[c] = 0.0f; }
++    for (int k = t + 16; k < 64; k += 32) sm80_dot2_iq2s_step<NC>(ra, rb, x, off, sgrid2, k, a16, b16);
++#pragma unroll
++    for (int c = 0; c < NC; ++c) {
++        sa[c] = __fadd_rn(sa[c], a16[c]);
++        sb[c] = __fadd_rn(sb[c], b16[c]);
++#pragma unroll
++        for (int o = 8; o > 0; o >>= 1) {
++            sa[c] += __shfl_xor_sync(0xffffffffu, sa[c], o);
++            sb[c] += __shfl_xor_sync(0xffffffffu, sb[c], o);
++        }
++    }
++}
++
++__global__ void __launch_bounds__(512, 2) sm80_gu_swiglu_iq2s_fast512_kernel(
++    const unsigned long long* __restrict__ grp_ptr, const int32_t* __restrict__ grp_start,
++    const int32_t* __restrict__ n_groups, const int32_t* __restrict__ ent_tok,
++    const block_q8_1* __restrict__ xq, NativeExpertLayout L, block_q8_1* __restrict__ hq) {
++    const int ng = *n_groups;
++    if ((int) blockIdx.y >= ng) return;
++    __shared__ uint2 sgrid2[1024];
++    __shared__ float sh[GRP_NC][32];
++    const int tid = threadIdx.x;
++    uint32_t* sg32 = reinterpret_cast<uint32_t*>(sgrid2);
++    const uint32_t* src32 = reinterpret_cast<const uint32_t*>(iq2s_grid);
++#pragma unroll
++    for (int j = 0; j < 4; ++j) sg32[j * 512 + tid] = src32[j * 512 + tid];
++    __syncthreads();
++    const int sw = tid >> 4, t = tid & 15, warp = tid >> 5, lane = tid & 31;
++    const int r = blockIdx.x * 32 + sw;
++    const size_t g_off = (size_t) r * L.gu_row, u_off = L.up_off + (size_t) r * L.gu_row;
++    for (int g = blockIdx.y; g < ng; g += gridDim.y) {
++        const uint8_t* blob = (const uint8_t*) grp_ptr[g];
++        const uint8_t* ra = blob + g_off;
++        const uint8_t* rb = blob + u_off;
++        const float sg = L.tail_off ? ((const float*) (blob + L.tail_off))[0] : 1.0f;
++        const float su = L.tail_off ? ((const float*) (blob + L.tail_off))[1] : 1.0f;
++        const int e0 = grp_start[g], e1 = grp_start[g + 1];
++        for (int e = e0; e < e1; e += GRP_NC) {
++            const int n = min(GRP_NC, e1 - e);
++            float gv[GRP_NC], uv[GRP_NC];
++            if (n == 1) {
++                const int off1[1] = { ent_tok[e] * 80 };
++                float a1[1], b1[1];
++                sm80_row_dot2_iq2s_sub16<1>(ra, rb, xq, off1, sgrid2, t, a1, b1);
++                gv[0] = a1[0]; uv[0] = b1[0];
++            } else if (n == 2) {
++                const int off2[2] = { ent_tok[e] * 80, ent_tok[e + 1] * 80 };
++                float a2[2], b2[2];
++                sm80_row_dot2_iq2s_sub16<2>(ra, rb, xq, off2, sgrid2, t, a2, b2);
++#pragma unroll
++                for (int c = 0; c < 2; ++c) { gv[c] = a2[c]; uv[c] = b2[c]; }
++            } else if (n == 3) {
++                const int off3[3] = { ent_tok[e] * 80, ent_tok[e + 1] * 80, ent_tok[e + 2] * 80 };
++                float a3[3], b3[3];
++                sm80_row_dot2_iq2s_sub16<3>(ra, rb, xq, off3, sgrid2, t, a3, b3);
++#pragma unroll
++                for (int c = 0; c < 3; ++c) { gv[c] = a3[c]; uv[c] = b3[c]; }
++            } else {
++                const int off4[4] = { ent_tok[e] * 80, ent_tok[e + 1] * 80, ent_tok[e + 2] * 80, ent_tok[e + 3] * 80 };
++                float a4[4], b4[4];
++                sm80_row_dot2_iq2s_sub16<4>(ra, rb, xq, off4, sgrid2, t, a4, b4);
++#pragma unroll
++                for (int c = 0; c < 4; ++c) { gv[c] = a4[c]; uv[c] = b4[c]; }
++            }
++#pragma unroll
++            for (int c = 0; c < GRP_NC; ++c) {
++                if (c < n && t == c) {
++                    const float gg = gv[c] * sg, uu = uv[c] * su;
++                    sh[c][sw] = __fmul_rn(gg / (1.0f + __expf(-gg)), uu);
++                }
++            }
++            __syncthreads();
++            if (warp < n) q8_1_store(sh[warp][lane], hq, (long long) (e + warp) * L.n_ff + (long long) blockIdx.x * 32 + lane);
++            __syncthreads();
++        }
++    }
++}
++
++// STRATA_SM80_GU_FAST=3: 256-thread block (__launch_bounds__(256, 3) -> up to 80 regs/thread, 0 spills, 3 blocks/SM),
++// 16 sub-warps of 16 lanes (100% active lanes), 2 passes of 16 (gate, up) row pairs per block, sgrid[512] + s_u/s_ds staged once!
++__global__ void __launch_bounds__(256, 3) sm80_gu_swiglu_iq3s_fast256_kernel(const unsigned long long* __restrict__ grp_ptr,
++                                                                             const int32_t* __restrict__ grp_start,
++                                                                             const int32_t* __restrict__ n_groups,
++                                                                             const int32_t* __restrict__ ent_tok,
++                                                                             const block_q8_1* __restrict__ xq,
++                                                                             NativeExpertLayout L,
++                                                                             block_q8_1* __restrict__ hq) {
++    const int ng = *n_groups;
++    if ((int) blockIdx.y >= ng) return;
++    __shared__ uint32_t sgrid[512];
++    STRATA_SHARED_ALIGN16(int4, s_u, ED_NC * 2 * ED_XB);
++    __shared__ float s_ds[ED_NC * ED_XB];
++    __shared__ float sh[GRP_NC][32];
++    const int tid = threadIdx.x;
++    sgrid[tid] = iq3s_grid[tid];
++    sgrid[tid + 256] = iq3s_grid[tid + 256];
++    const int sw = tid >> 4, t = tid & 15, warp = tid >> 5, lane = tid & 31;
++    const int dummy_off1[1] = {0}, dummy_off2[2] = {0,0}, dummy_off3[3] = {0,0,0}, dummy_off4[4] = {0,0,0,0};
++    for (int g = blockIdx.y; g < ng; g += gridDim.y) {
++        const uint8_t* blob = (const uint8_t*) grp_ptr[g];
++        const float sg = L.tail_off ? ((const float*) (blob + L.tail_off))[0] : 1.0f;
++        const float su = L.tail_off ? ((const float*) (blob + L.tail_off))[1] : 1.0f;
++        const int e0 = grp_start[g], e1 = grp_start[g + 1];
++        for (int e = e0; e < e1; e += GRP_NC) {
++            const int n = min(GRP_NC, e1 - e);
++            for (int c = 0; c < n; ++c) {
++                ed_stage_entry<ED_XB, true>(s_u, s_ds, c, xq + (size_t) ent_tok[e + c] * ED_XB, tid);
++            }
++            __syncthreads();
++#pragma unroll
++            for (int p = 0; p < 2; ++p) {
++                const int r = blockIdx.x * 32 + p * 16 + sw;
++                const uint8_t* ra = blob + (size_t) r * L.gu_row;
++                const uint8_t* rb = blob + L.up_off + (size_t) r * L.gu_row;
++                float gv[GRP_NC], uv[GRP_NC];
++                if (n == 1) {
++                    float a1[1], b1[1];
++                    sm80_row_dot2_iq3s_sub16<1, true>(ra, rb, xq, dummy_off1, s_u, s_ds, sgrid, t, a1, b1);
++                    gv[0] = a1[0]; uv[0] = b1[0];
++                } else if (n == 2) {
++                    float a2[2], b2[2];
++                    sm80_row_dot2_iq3s_sub16<2, true>(ra, rb, xq, dummy_off2, s_u, s_ds, sgrid, t, a2, b2);
++#pragma unroll
++                    for (int c = 0; c < 2; ++c) { gv[c] = a2[c]; uv[c] = b2[c]; }
++                } else if (n == 3) {
++                    float a3[3], b3[3];
++                    sm80_row_dot2_iq3s_sub16<3, true>(ra, rb, xq, dummy_off3, s_u, s_ds, sgrid, t, a3, b3);
++#pragma unroll
++                    for (int c = 0; c < 3; ++c) { gv[c] = a3[c]; uv[c] = b3[c]; }
++                } else {
++                    float a4[4], b4[4];
++                    sm80_row_dot2_iq3s_sub16<4, true>(ra, rb, xq, dummy_off4, s_u, s_ds, sgrid, t, a4, b4);
++#pragma unroll
++                    for (int c = 0; c < 4; ++c) { gv[c] = a4[c]; uv[c] = b4[c]; }
++                }
++#pragma unroll
++                for (int c = 0; c < GRP_NC; ++c) {
++                    if (c < n && t == c) {
++                        const float gg = gv[c] * sg, uu = uv[c] * su;
++                        sh[c][p * 16 + sw] = __fmul_rn(gg / (1.0f + __expf(-gg)), uu);
++                    }
++                }
++            }
++            __syncthreads();
++            if (warp < n) q8_1_store(sh[warp][lane], hq, (long long) (e + warp) * L.n_ff + (long long) blockIdx.x * 32 + lane);
++            __syncthreads();
++        }
++    }
++}
++
++// sm_80 custom kernel #1 (STRATA_SM80_GU_ED=1)
++template<int TG>
++__global__ void __launch_bounds__(512, 2) sm80_expdec_gu_swiglu_kernel(const unsigned long long* __restrict__ grp_ptr,
++                                                                      const int32_t* __restrict__ grp_start,
++                                                                      const int32_t* __restrict__ n_groups,
++                                                                      const int32_t* __restrict__ ent_tok,
++                                                                      const block_q8_1* __restrict__ xq,
++                                                                      NativeExpertLayout L,
++                                                                      block_q8_1* __restrict__ hq) {
++#if defined(__HIPCC__)
++#pragma clang fp contract(off)
++#endif
++    const int ng = *n_groups;
++    if ((int) blockIdx.y >= ng) return;
++    STRATA_SHARED_ALIGN16(int4, s_u, ED_NC * 2 * ED_XB);
++    __shared__ float s_ds[ED_NC * ED_XB];
++    STRATA_SHARED_ALIGN16_U32(s_grid_buf, EdGrid<TG>::words);
++    __shared__ float sh[GRP_NC][32];
++    const int tid = threadIdx.x;
++    if (tid < 256) EdGrid<TG>::copy(s_grid_buf, tid);
++    const int tid0 = tid & 255, half = tid >> 8;
++    const int sw = tid >> 4, t = tid & 15, warp = tid >> 5, lane = tid & 31;
++    const int r = blockIdx.x * 32 + sw;
++    const size_t g_off = (size_t) r * L.gu_row, u_off = L.up_off + (size_t) r * L.gu_row;
++    for (int g = blockIdx.y; g < ng; g += gridDim.y) {
++        const uint8_t* blob = (const uint8_t*) grp_ptr[g];
++        const uint8_t* wr[2] = { blob + g_off, blob + u_off };
++        const float sg = L.tail_off ? ((const float*) (blob + L.tail_off))[0] : 1.0f;
++        const float su = L.tail_off ? ((const float*) (blob + L.tail_off))[1] : 1.0f;
++        const int e0 = grp_start[g], e1 = grp_start[g + 1];
++        for (int e = e0; e < e1; e += GRP_NC) {
++            const int n = min(GRP_NC, e1 - e);
++            for (int c = half; c < n; c += 2) {
++                ed_stage_entry<ED_XB, true>(s_u, s_ds, c, xq + (size_t) ent_tok[e + c] * ED_XB, tid0);
++            }
++            __syncthreads();
++            float gv[GRP_NC], uv[GRP_NC];
++            if (n == 1) {
++                float s1[2][1];
++                ed_gu_rows<TG, 2, 1>(wr, s_u, s_ds, s_grid_buf, t, s1);
++                gv[0] = s1[0][0]; uv[0] = s1[1][0];
++            } else if (n == 2) {
++                float s2[2][2];
++                ed_gu_rows<TG, 2, 2>(wr, s_u, s_ds, s_grid_buf, t, s2);
++#pragma unroll
++                for (int c = 0; c < 2; ++c) { gv[c] = s2[0][c]; uv[c] = s2[1][c]; }
++            } else if (n == 3) {
++                float s3[2][3];
++                ed_gu_rows<TG, 2, 3>(wr, s_u, s_ds, s_grid_buf, t, s3);
++#pragma unroll
++                for (int c = 0; c < 3; ++c) { gv[c] = s3[0][c]; uv[c] = s3[1][c]; }
++            } else {
++                float s4[2][4];
++                ed_gu_rows<TG, 2, 4>(wr, s_u, s_ds, s_grid_buf, t, s4);
++#pragma unroll
++                for (int c = 0; c < 4; ++c) { gv[c] = s4[0][c]; uv[c] = s4[1][c]; }
++            }
++#pragma unroll
++            for (int c = 0; c < GRP_NC; ++c) {
++                if (c < n && t == c) {
++                    const float gg = gv[c] * sg, uu = uv[c] * su;
++#if defined(__HIPCC__)
++                    sh[c][sw] = (gg / (1.0f + __expf(-gg))) * uu;
++#else
++                    sh[c][sw] = __fmul_rn(gg / (1.0f + __expf(-gg)), uu);
++#endif
++                }
++            }
++            __syncthreads();
++            if (warp < n) q8_1_store(sh[warp][lane], hq, (long long) (e + warp) * L.n_ff + (long long) blockIdx.x * 32 + lane);
++            __syncthreads();
++        }
++    }
++}
++
++// Helper: stage 35,200 B (32 IQ3_S rows = 2,200 uint4) from global memory into shared memory with 16-byte cp.async.
++__device__ __forceinline__ bool sm80_stage_iq3s_32rows(uint32_t* __restrict__ dst_smem,
++                                                       const uint8_t* __restrict__ src_glob, int tid) {
++    constexpr int NU4 = (32 * 1100) / 16;   // 2200
++    if ((((uintptr_t) src_glob) & 15) == 0) {
++        const uint4* src4 = reinterpret_cast<const uint4*>(src_glob);
++        uint4* dst4 = reinterpret_cast<uint4*>(dst_smem);
++#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 800
++#pragma unroll
++        for (int k = 0; k < 5; ++k) {
++            const int idx = tid + 512 * k;
++            if (idx < NU4) {
++                const unsigned sa = __cvta_generic_to_shared(dst4 + idx);
++                asm volatile("cp.async.ca.shared.global [%0], [%1], 16;\n" :: "r"(sa), "l"(src4 + idx));
++            }
++        }
++        asm volatile("cp.async.commit_group;\n" ::: "memory");
++        return true;
++#else
++#pragma unroll
++        for (int k = 0; k < 5; ++k) {
++            const int idx = tid + 512 * k;
++            if (idx < NU4) dst4[idx] = __ldg(src4 + idx);
++        }
++        return false;
++#endif
++    } else {
++        const uint16_t* s2 = reinterpret_cast<const uint16_t*>(src_glob);
++        uint16_t* d2 = reinterpret_cast<uint16_t*>(dst_smem);
++        for (int i = tid; i < (32 * 1100) / 2; i += 512) d2[i] = s2[i];
++        return false;
++    }
++}
++
++// sm_80 custom kernel #5A (STRATA_SM80_GU_STAGED=1): IQ3_S gate/up + SwiGLU + q8_1 with single-buffered 35.2 KB
++// cp.async 16-byte coalesced weight staging (eliminates 9 scattered 1B/2B global loads per block_iq3_s item) and
++// half the register pressure (row_dot_80_sub16). 100% bitwise identical to native_gu_swiglu_kernel<21>.
++__global__ void __launch_bounds__(512, 2) sm80_gu_swiglu_iq3s_staged1_kernel(const unsigned long long* __restrict__ grp_ptr,
++                                                                             const int32_t* __restrict__ grp_start,
++                                                                             const int32_t* __restrict__ n_groups,
++                                                                             const int32_t* __restrict__ ent_tok,
++                                                                             const block_q8_1* __restrict__ xq,
++                                                                             NativeExpertLayout L,
++                                                                             block_q8_1* __restrict__ hq) {
++    const int ng = *n_groups;
++    if ((int) blockIdx.y >= ng) return;
++    STRATA_SHARED_ALIGN16_U32(s_w, (32 * 1100) / 4);
++    __shared__ float sh[GRP_NC][32];
++    const int tid = threadIdx.x;
++    const int sw = tid >> 4, t = tid & 15, warp = tid >> 5, lane = tid & 31;
++    const int r0 = blockIdx.x * 32;
++    const uint8_t* w_row = reinterpret_cast<const uint8_t*>(s_w) + sw * 1100;
++    for (int g = blockIdx.y; g < ng; g += gridDim.y) {
++        const uint8_t* blob = (const uint8_t*) grp_ptr[g];
++        const float sg = L.tail_off ? ((const float*) (blob + L.tail_off))[0] : 1.0f;
++        const float su = L.tail_off ? ((const float*) (blob + L.tail_off))[1] : 1.0f;
++        const uint8_t* g_base = blob + (size_t) r0 * 1100;
++        const uint8_t* u_base = blob + L.up_off + (size_t) r0 * 1100;
++        const int e0 = grp_start[g], e1 = grp_start[g + 1];
++        for (int e = e0; e < e1; e += GRP_NC) {
++            const int n = min(GRP_NC, e1 - e);
++            const bool a0 = sm80_stage_iq3s_32rows(s_w, g_base, tid);
++#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 800
++            if (a0) asm volatile("cp.async.wait_all;\n" ::: "memory");
++#endif
++            __syncthreads();
++            float gv[GRP_NC], uv[GRP_NC];
++            if (n == 1) {
++                const int off1[1] = { ent_tok[e] * 80 };
++                float a1[1];
++                row_dot_80_sub16<21, 1, true, false>(w_row, xq, off1, 1, t, a1, nullptr);
++                gv[0] = a1[0];
++            } else if (n == 2) {
++                const int off2[2] = { ent_tok[e] * 80, ent_tok[e + 1] * 80 };
++                float a2[2];
++                row_dot_80_sub16<21, 2, true, false>(w_row, xq, off2, 2, t, a2, nullptr);
++#pragma unroll
++                for (int c = 0; c < 2; ++c) gv[c] = a2[c];
++            } else if (n == 3) {
++                const int off3[3] = { ent_tok[e] * 80, ent_tok[e + 1] * 80, ent_tok[e + 2] * 80 };
++                float a3[3];
++                row_dot_80_sub16<21, 3, true, false>(w_row, xq, off3, 3, t, a3, nullptr);
++#pragma unroll
++                for (int c = 0; c < 3; ++c) gv[c] = a3[c];
++            } else {
++                const int off4[4] = { ent_tok[e] * 80, ent_tok[e + 1] * 80, ent_tok[e + 2] * 80, ent_tok[e + 3] * 80 };
++                float a4[4];
++                row_dot_80_sub16<21, 4, true, false>(w_row, xq, off4, 4, t, a4, nullptr);
++#pragma unroll
++                for (int c = 0; c < 4; ++c) gv[c] = a4[c];
++            }
++            __syncthreads();
++            const bool a1f = sm80_stage_iq3s_32rows(s_w, u_base, tid);
++#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 800
++            if (a1f) asm volatile("cp.async.wait_all;\n" ::: "memory");
++#endif
++            __syncthreads();
++            if (n == 1) {
++                const int off1[1] = { ent_tok[e] * 80 };
++                float b1[1];
++                row_dot_80_sub16<21, 1, true, false>(w_row, xq, off1, 1, t, b1, nullptr);
++                uv[0] = b1[0];
++            } else if (n == 2) {
++                const int off2[2] = { ent_tok[e] * 80, ent_tok[e + 1] * 80 };
++                float b2[2];
++                row_dot_80_sub16<21, 2, true, false>(w_row, xq, off2, 2, t, b2, nullptr);
++#pragma unroll
++                for (int c = 0; c < 2; ++c) uv[c] = b2[c];
++            } else if (n == 3) {
++                const int off3[3] = { ent_tok[e] * 80, ent_tok[e + 1] * 80, ent_tok[e + 2] * 80 };
++                float b3[3];
++                row_dot_80_sub16<21, 3, true, false>(w_row, xq, off3, 3, t, b3, nullptr);
++#pragma unroll
++                for (int c = 0; c < 3; ++c) uv[c] = b3[c];
++            } else {
++                const int off4[4] = { ent_tok[e] * 80, ent_tok[e + 1] * 80, ent_tok[e + 2] * 80, ent_tok[e + 3] * 80 };
++                float b4[4];
++                row_dot_80_sub16<21, 4, true, false>(w_row, xq, off4, 4, t, b4, nullptr);
++#pragma unroll
++                for (int c = 0; c < 4; ++c) uv[c] = b4[c];
++            }
++#pragma unroll
++            for (int c = 0; c < GRP_NC; ++c) {
++                if (c < n && t == c) {
++                    const float gg = gv[c] * sg, uu = uv[c] * su;
++                    sh[c][sw] = __fmul_rn(gg / (1.0f + __expf(-gg)), uu);
++                }
++            }
++            __syncthreads();
++            if (warp < n) q8_1_store(sh[warp][lane], hq, (long long) (e + warp) * L.n_ff + (long long) r0 + lane);
++            __syncthreads();
++        }
++    }
++}
++
++// sm_80 custom kernel #5B/5C (STRATA_SM80_GU_STAGED=2 / =3): Double-buffered 70.4 KB dynamic smem cp.async IQ3_S
++// gate/up + SwiGLU + q8_1: UP weights stream into buf1 in background while GATE dot products execute on buf0!
++// Loads both gate and up ONCE per group (reused across all e chunks). STAGE_GRID=true also stages iq3s_grid + masks
++// (74.9 KB total -> still fits 2 full 512-thread blocks/SM on 164 KB GA100). 100% bitwise identical!
++template<bool STAGE_GRID>
++__global__ void __launch_bounds__(512, 2) sm80_gu_swiglu_iq3s_dbuf_kernel(const unsigned long long* __restrict__ grp_ptr,
++                                                                          const int32_t* __restrict__ grp_start,
++                                                                          const int32_t* __restrict__ n_groups,
++                                                                          const int32_t* __restrict__ ent_tok,
++                                                                          const block_q8_1* __restrict__ xq,
++                                                                          NativeExpertLayout L,
++                                                                          block_q8_1* __restrict__ hq) {
++    const int ng = *n_groups;
++    if ((int) blockIdx.y >= ng) return;
++    extern __shared__ __align__(16) uint32_t s_w_dyn[];
++    uint32_t* buf0 = s_w_dyn;
++    uint32_t* buf1 = s_w_dyn + (32 * 1100) / 4;
++    STRATA_SHARED_ALIGN16_U32(s_grid_buf, STAGE_GRID ? 1024 : 1);
++    __shared__ float sh[GRP_NC][32];
++    const int tid = threadIdx.x;
++    if constexpr (STAGE_GRID) {
++        if (tid < 256) EdGrid<21>::copy(s_grid_buf, tid);
++    }
++    const uint32_t* s_grid = STAGE_GRID ? s_grid_buf : nullptr;
++    const int sw = tid >> 4, t = tid & 15, warp = tid >> 5, lane = tid & 31;
++    const int r0 = blockIdx.x * 32;
++    const uint8_t* w_g = reinterpret_cast<const uint8_t*>(buf0) + sw * 1100;
++    const uint8_t* w_u = reinterpret_cast<const uint8_t*>(buf1) + sw * 1100;
++    for (int g = blockIdx.y; g < ng; g += gridDim.y) {
++        const uint8_t* blob = (const uint8_t*) grp_ptr[g];
++        const float sg = L.tail_off ? ((const float*) (blob + L.tail_off))[0] : 1.0f;
++        const float su = L.tail_off ? ((const float*) (blob + L.tail_off))[1] : 1.0f;
++        const uint8_t* g_base = blob + (size_t) r0 * 1100;
++        const uint8_t* u_base = blob + L.up_off + (size_t) r0 * 1100;
++        const bool a0 = sm80_stage_iq3s_32rows(buf0, g_base, tid);
++        const bool a1 = sm80_stage_iq3s_32rows(buf1, u_base, tid);
++#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 800
++        if (a0 && a1) asm volatile("cp.async.wait_group 1;\n" ::: "memory");
++        else if (a0 || a1) asm volatile("cp.async.wait_all;\n" ::: "memory");
++#endif
++        __syncthreads();
++        const int e0 = grp_start[g], e1 = grp_start[g + 1];
++        for (int e = e0; e < e1; e += GRP_NC) {
++            const int n = min(GRP_NC, e1 - e);
++            float gv[GRP_NC], uv[GRP_NC];
++            if (n == 1) {
++                const int off1[1] = { ent_tok[e] * 80 };
++                float a1v[1];
++                row_dot_80_sub16<21, 1, true, STAGE_GRID>(w_g, xq, off1, 1, t, a1v, s_grid);
++                gv[0] = a1v[0];
++            } else if (n == 2) {
++                const int off2[2] = { ent_tok[e] * 80, ent_tok[e + 1] * 80 };
++                float a2v[2];
++                row_dot_80_sub16<21, 2, true, STAGE_GRID>(w_g, xq, off2, 2, t, a2v, s_grid);
++#pragma unroll
++                for (int c = 0; c < 2; ++c) gv[c] = a2v[c];
++            } else if (n == 3) {
++                const int off3[3] = { ent_tok[e] * 80, ent_tok[e + 1] * 80, ent_tok[e + 2] * 80 };
++                float a3v[3];
++                row_dot_80_sub16<21, 3, true, STAGE_GRID>(w_g, xq, off3, 3, t, a3v, s_grid);
++#pragma unroll
++                for (int c = 0; c < 3; ++c) gv[c] = a3v[c];
++            } else {
++                const int off4[4] = { ent_tok[e] * 80, ent_tok[e + 1] * 80, ent_tok[e + 2] * 80, ent_tok[e + 3] * 80 };
++                float a4v[4];
++                row_dot_80_sub16<21, 4, true, STAGE_GRID>(w_g, xq, off4, 4, t, a4v, s_grid);
++#pragma unroll
++                for (int c = 0; c < 4; ++c) gv[c] = a4v[c];
++            }
++#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 800
++            if (e == e0 && a0 && a1) {
++                asm volatile("cp.async.wait_group 0;\n" ::: "memory");
++                __syncthreads();
++            }
++#endif
++            if (n == 1) {
++                const int off1[1] = { ent_tok[e] * 80 };
++                float b1v[1];
++                row_dot_80_sub16<21, 1, true, STAGE_GRID>(w_u, xq, off1, 1, t, b1v, s_grid);
++                uv[0] = b1v[0];
++            } else if (n == 2) {
++                const int off2[2] = { ent_tok[e] * 80, ent_tok[e + 1] * 80 };
++                float b2v[2];
++                row_dot_80_sub16<21, 2, true, STAGE_GRID>(w_u, xq, off2, 2, t, b2v, s_grid);
++#pragma unroll
++                for (int c = 0; c < 2; ++c) uv[c] = b2v[c];
++            } else if (n == 3) {
++                const int off3[3] = { ent_tok[e] * 80, ent_tok[e + 1] * 80, ent_tok[e + 2] * 80 };
++                float b3v[3];
++                row_dot_80_sub16<21, 3, true, STAGE_GRID>(w_u, xq, off3, 3, t, b3v, s_grid);
++#pragma unroll
++                for (int c = 0; c < 3; ++c) uv[c] = b3v[c];
++            } else {
++                const int off4[4] = { ent_tok[e] * 80, ent_tok[e + 1] * 80, ent_tok[e + 2] * 80, ent_tok[e + 3] * 80 };
++                float b4v[4];
++                row_dot_80_sub16<21, 4, true, STAGE_GRID>(w_u, xq, off4, 4, t, b4v, s_grid);
++#pragma unroll
++                for (int c = 0; c < 4; ++c) uv[c] = b4v[c];
++            }
++#pragma unroll
++            for (int c = 0; c < GRP_NC; ++c) {
++                if (c < n && t == c) {
++                    const float gg = gv[c] * sg, uu = uv[c] * su;
++                    sh[c][sw] = __fmul_rn(gg / (1.0f + __expf(-gg)), uu);
++                }
++            }
++            __syncthreads();
++            if (warp < n) q8_1_store(sh[warp][lane], hq, (long long) (e + warp) * L.n_ff + (long long) r0 + lane);
++            __syncthreads();
++        }
++    }
++}
++
++// sm_80 custom kernel #2A (STRATA_SM80_DOWN_STAGED=1)
++__global__ void __launch_bounds__(256, 4) sm80_down_iq4nl_staged_kernel(const unsigned long long* __restrict__ grp_ptr,
++                                                                        const int32_t* __restrict__ grp_start,
++                                                                        const int32_t* __restrict__ n_groups,
++                                                                        const int32_t* __restrict__ ent_dst,
++                                                                        const block_q8_1* __restrict__ hq,
++                                                                        NativeExpertLayout L,
++                                                                        float* __restrict__ out) {
++    constexpr int RB = 32;
++    constexpr int DROW = 360;
++    constexpr int WB = RB * DROW;
++    const int ng = *n_groups;
++    if ((int) blockIdx.y >= ng) return;
++    STRATA_SHARED_ALIGN16_U32(s_w, WB / 4);
++    STRATA_SHARED_ALIGN16_U32(s_hq_buf, GRP_NC * 20 * 9);
++    const int tid = threadIdx.x;
++    const int sub = tid >> 3, t = tid & 7;
++    const int r0 = blockIdx.x * RB;
++    const int nrow = min(RB, (int) L.n_embd - r0);
++    const int r = r0 + sub;
++    const bool valid_r = (sub < nrow);
++    const block_q8_1* s_hq = reinterpret_cast<const block_q8_1*>(s_hq_buf);
++    const uint8_t* wr = reinterpret_cast<const uint8_t*>(s_w) + (valid_r ? sub : 0) * DROW;
++    for (int g = blockIdx.y; g < ng; g += gridDim.y) {
++        if (g != (int) blockIdx.y) __syncthreads();
++        const unsigned long long gpu = grp_ptr[g];
++        const uint8_t* gp = (const uint8_t*) gpu + L.down_off + (size_t) r0 * DROW;
++        const float sd = L.tail_off ? ((const float*) (gpu + L.tail_off))[2] : 1.0f;
++        const int e0 = grp_start[g], e1 = grp_start[g + 1];
++        const int nbytes = nrow * DROW;
++        bool used_cp_async = false;
++        if ((((uintptr_t) gp) & 15) == 0 && (nbytes & 15) == 0) {
++            const uint4* src = reinterpret_cast<const uint4*>(gp);
++            uint4* dw = reinterpret_cast<uint4*>(s_w);
++            const int nu4 = nbytes >> 4;
++#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 800
++            used_cp_async = true;
++#pragma unroll
++            for (int k = 0; k < 3; ++k) {
++                const int idx = tid + 256 * k;
++                if (idx < nu4) {
++                    const unsigned smem_addr = __cvta_generic_to_shared(dw + idx);
++                    asm volatile("cp.async.ca.shared.global [%0], [%1], 16;\n" :: "r"(smem_addr), "l"(src + idx));
++                }
++            }
++            asm volatile("cp.async.commit_group;\n" ::: "memory");
++#else
++            uint4 v[3];
++#pragma unroll
++            for (int k = 0; k < 3; ++k)
++                if (tid + 256 * k < nu4) v[k] = __ldg(src + tid + 256 * k);
++#pragma unroll
++            for (int k = 0; k < 3; ++k)
++                if (tid + 256 * k < nu4) dw[tid + 256 * k] = v[k];
++#endif
++        } else {
++            const uint16_t* s2 = reinterpret_cast<const uint16_t*>(gp);
++            uint16_t* d2 = reinterpret_cast<uint16_t*>(s_w);
++            for (int i = tid; i < (nbytes >> 1); i += 256) d2[i] = s2[i];
++        }
++        for (int e = e0; e < e1; e += GRP_NC) {
++            const int n = min(GRP_NC, e1 - e);
++            if (e != e0) __syncthreads();
++            const uint32_t* src_hq = reinterpret_cast<const uint32_t*>(hq + (size_t) e * 20);
++            const int words = n * (20 * 9);
++            for (int i = tid; i < words; i += 256) s_hq_buf[i] = src_hq[i];
++#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 800
++            if (e == e0 && used_cp_async) {
++                asm volatile("cp.async.wait_all;\n" ::: "memory");
++            }
++#endif
++            __syncthreads();
++            if (valid_r) {
++                if (n == 1) {
++                    const int off1[1] = { 0 };
++                    float s1[1];
++                    row_dot_sub8<20, 1, true, false>(wr, s_hq, off1, 1, t, s1, nullptr);
++                    if (t == 0) out[(size_t) ent_dst[e] * L.n_embd + r] = s1[0] * sd;
++                } else if (n == 2) {
++                    const int off2[2] = { 0, 20 };
++                    float s2[2];
++                    row_dot_sub8<20, 2, true, false>(wr, s_hq, off2, 2, t, s2, nullptr);
++                    if (t < 2) out[(size_t) ent_dst[e + t] * L.n_embd + r] = s2[t] * sd;
++                } else if (n == 3) {
++                    const int off3[3] = { 0, 20, 40 };
++                    float s3[3];
++                    row_dot_sub8<20, 3, true, false>(wr, s_hq, off3, 3, t, s3, nullptr);
++                    if (t < 3) out[(size_t) ent_dst[e + t] * L.n_embd + r] = s3[t] * sd;
++                } else {
++                    const int off4[4] = { 0, 20, 40, 60 };
++                    float s4[4];
++                    row_dot_sub8<20, 4, true, false>(wr, s_hq, off4, 4, t, s4, nullptr);
++                    if (t < 4) out[(size_t) ent_dst[e + t] * L.n_embd + r] = s4[t] * sd;
++                }
++            }
++        }
++    }
++}
++
++// sm_80 custom kernel #2B (STRATA_SM80_DOWN_STAGED=2) [PROVEN WINNER: -0.25..-0.29 ms/window]
++__global__ void __launch_bounds__(256, 4) sm80_down_iq4nl_staged_ed_kernel(const unsigned long long* __restrict__ grp_ptr,
++                                                                           const int32_t* __restrict__ grp_start,
++                                                                           const int32_t* __restrict__ n_groups,
++                                                                           const int32_t* __restrict__ ent_dst,
++                                                                           const block_q8_1* __restrict__ hq,
++                                                                           NativeExpertLayout L,
++                                                                           float* __restrict__ out) {
++    constexpr int RB = 32;
++    constexpr int DROW = 360;
++    constexpr int WB = RB * DROW;
++    const int ng = *n_groups;
++    if ((int) blockIdx.y >= ng) return;
++    STRATA_SHARED_ALIGN16_U32(s_w, WB / 4);
++    STRATA_SHARED_ALIGN16(int4, s_u, ED_NC * 2 * ED_HB);
++    __shared__ float s_ds[ED_NC * ED_HB];
++    const int tid = threadIdx.x;
++    const int sub = tid >> 3, t = tid & 7;
++    const int r0 = blockIdx.x * RB;
++    const int nrow = min(RB, (int) L.n_embd - r0);
++    const int r = r0 + sub;
++    const bool valid_r = (sub < nrow);
++    const uint8_t* wr[1] = { reinterpret_cast<const uint8_t*>(s_w) + (valid_r ? sub : 0) * DROW };
++    const int2* s_p = reinterpret_cast<const int2*>(s_u);
++    for (int g = blockIdx.y; g < ng; g += gridDim.y) {
++        if (g != (int) blockIdx.y) __syncthreads();
++        const unsigned long long gpu = grp_ptr[g];
++        const uint8_t* gp = (const uint8_t*) gpu + L.down_off + (size_t) r0 * DROW;
++        const float sd = L.tail_off ? ((const float*) (gpu + L.tail_off))[2] : 1.0f;
++        const int e0 = grp_start[g], e1 = grp_start[g + 1];
++        const int nbytes = nrow * DROW;
++        bool used_cp_async = false;
++        if ((((uintptr_t) gp) & 15) == 0 && (nbytes & 15) == 0) {
++            const uint4* src = reinterpret_cast<const uint4*>(gp);
++            uint4* dw = reinterpret_cast<uint4*>(s_w);
++            const int nu4 = nbytes >> 4;
++#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 800
++            used_cp_async = true;
++#pragma unroll
++            for (int k = 0; k < 3; ++k) {
++                const int idx = tid + 256 * k;
++                if (idx < nu4) {
++                    const unsigned smem_addr = __cvta_generic_to_shared(dw + idx);
++                    asm volatile("cp.async.ca.shared.global [%0], [%1], 16;\n" :: "r"(smem_addr), "l"(src + idx));
++                }
++            }
++            asm volatile("cp.async.commit_group;\n" ::: "memory");
++#else
++            uint4 v[3];
++#pragma unroll
++            for (int k = 0; k < 3; ++k)
++                if (tid + 256 * k < nu4) v[k] = __ldg(src + tid + 256 * k);
++#pragma unroll
++            for (int k = 0; k < 3; ++k)
++                if (tid + 256 * k < nu4) dw[tid + 256 * k] = v[k];
++#endif
++        } else {
++            const uint16_t* s2 = reinterpret_cast<const uint16_t*>(gp);
++            uint16_t* d2 = reinterpret_cast<uint16_t*>(s_w);
++            for (int i = tid; i < (nbytes >> 1); i += 256) d2[i] = s2[i];
++        }
++        for (int e = e0; e < e1; e += ED_NC) {
++            const int n = min(ED_NC, e1 - e);
++            if (e != e0) __syncthreads();
++            {
++                const int c_st = tid >> 6, tid64 = tid & 63;
++                if (c_st < n) {
++                    ed_stage_entry<ED_HB, false>(s_u, s_ds, c_st, hq + (size_t) (e + c_st) * ED_HB, tid64);
++                }
++            }
++#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 800
++            if (e == e0 && used_cp_async) {
++                asm volatile("cp.async.wait_all;\n" ::: "memory");
++            }
++#endif
++            __syncthreads();
++            if (valid_r) {
++                if (n == 1) {
++                    float s1[1][1];
++                    ed_d20_rows<1, 1>(wr, s_p, s_ds, t, s1);
++                    if (t == 0) out[(size_t) ent_dst[e] * L.n_embd + r] = s1[0][0] * sd;
++                } else if (n == 2) {
++                    float s2[1][2];
++                    ed_d20_rows<1, 2>(wr, s_p, s_ds, t, s2);
++#pragma unroll
++                    for (int c = 0; c < 2; ++c)
++                        if (t == c) out[(size_t) ent_dst[e + c] * L.n_embd + r] = s2[0][c] * sd;
++                } else if (n == 3) {
++                    float s3[1][3];
++                    ed_d20_rows<1, 3>(wr, s_p, s_ds, t, s3);
++#pragma unroll
++                    for (int c = 0; c < 3; ++c)
++                        if (t == c) out[(size_t) ent_dst[e + c] * L.n_embd + r] = s3[0][c] * sd;
++                } else {
++                    float s4[1][4];
++                    ed_d20_rows<1, 4>(wr, s_p, s_ds, t, s4);
++#pragma unroll
++                    for (int c = 0; c < 4; ++c)
++                        if (t == c) out[(size_t) ent_dst[e + c] * L.n_embd + r] = s4[0][c] * sd;
++                }
++            }
++        }
++    }
++}
++
+ // ---------------------------------------------------------------- dequant (dequantize.cuh)
+ template<typename dst_t> __device__ __forceinline__ dst_t cvt(float v);
+ template<> __device__ __forceinline__ float cvt<float>(float v) { return v; }
+@@ -4287,6 +5390,49 @@
+         // gate/up) went through here on every 12.0 card from 147-verify on: half of each gate/up row, looping answers.
+         if ((L.n_embd / Fmt<TG>::qk) * Fmt<TG>::ipb != 80) return false;
+         const dim3 grid((unsigned) (L.n_ff / 32), (unsigned) gy);
++        if constexpr (TG == 21) {
++            static const int sm80_gu_fast = [] { const char* v = std::getenv("STRATA_SM80_GU_FAST"); return v ? std::atoi(v) : 0; }();
++            if (sm80_gu_fast == 1) {
++                sm80_gu_swiglu_iq3s_fast512_kernel<true><<<grid, 512, 0, s>>>(grp_ptr, grp_start, n_groups, ent_tok, X, L, hq);
++                return true;
++            } else if (sm80_gu_fast == 2 || sm80_gu_fast == 4) {
++                sm80_gu_swiglu_iq3s_fast512_kernel<false><<<grid, 512, 0, s>>>(grp_ptr, grp_start, n_groups, ent_tok, X, L, hq);
++                return true;
++            } else if (sm80_gu_fast == 3) {
++                sm80_gu_swiglu_iq3s_fast256_kernel<<<grid, 256, 0, s>>>(grp_ptr, grp_start, n_groups, ent_tok, X, L, hq);
++                return true;
++            }
++            static const int sm80_gu_st = [] { const char* v = std::getenv("STRATA_SM80_GU_STAGED"); return v ? std::atoi(v) : 0; }();
++            if (sm80_gu_st > 0 && L.gu_row == 1100) {
++                if (sm80_gu_st == 1) {
++                    sm80_gu_swiglu_iq3s_staged1_kernel<<<grid, 512, 0, s>>>(grp_ptr, grp_start, n_groups, ent_tok, X, L, hq);
++                    return true;
++                } else if (sm80_gu_st == 2 || sm80_gu_st == 3) {
++                    static bool init_db[64] = {};
++                    int dev = 0;
++                    cudaGetDevice(&dev);
++                    if (dev >= 0 && dev < 64 && !init_db[dev]) {
++                        cudaFuncSetAttribute(sm80_gu_swiglu_iq3s_dbuf_kernel<false>, cudaFuncAttributeMaxDynamicSharedMemorySize, 70400);
++                        cudaFuncSetAttribute(sm80_gu_swiglu_iq3s_dbuf_kernel<false>, cudaFuncAttributePreferredSharedMemoryCarveout, 100);
++                        cudaFuncSetAttribute(sm80_gu_swiglu_iq3s_dbuf_kernel<true>, cudaFuncAttributeMaxDynamicSharedMemorySize, 70400);
++                        cudaFuncSetAttribute(sm80_gu_swiglu_iq3s_dbuf_kernel<true>, cudaFuncAttributePreferredSharedMemoryCarveout, 100);
++                        init_db[dev] = true;
++                    }
++                    if (sm80_gu_st == 3)
++                        sm80_gu_swiglu_iq3s_dbuf_kernel<true><<<grid, 512, 70400, s>>>(grp_ptr, grp_start, n_groups, ent_tok, X, L, hq);
++                    else
++                        sm80_gu_swiglu_iq3s_dbuf_kernel<false><<<grid, 512, 70400, s>>>(grp_ptr, grp_start, n_groups, ent_tok, X, L, hq);
++                    return true;
++                }
++            }
++        }
++        if constexpr (TG == 16 || TG == 17 || TG == 18 || TG == 21 || TG == 22) {
++            static const bool sm80_gu_ed = env_on("STRATA_SM80_GU_ED");
++            if (sm80_gu_ed) {
++                sm80_expdec_gu_swiglu_kernel<TG><<<grid, 512, 0, s>>>(grp_ptr, grp_start, n_groups, ent_tok, X, L, hq);
++                return true;
++            }
++        }
+         bool stage = false;
+         if constexpr (kStageIqGrid<TG>) stage = g_stage_grid && !((TG == 18 || TG == 21) && !stage_tables_on()) && !(kTqType<TG> && !tq_stage_on());
+         if constexpr (kStageIqGrid<TG>) {
+@@ -4313,7 +5459,19 @@
+         else native_down_multi_kernel<TD, true, false><<<grid, 256, 0, s>>>(grp_ptr, grp_start, n_groups, ent_dst, hq, L, out);
+     }
+     else if (g_no_sub16_gu) native_down_multi_kernel<TD, false><<<grid, 256, 0, s>>>(grp_ptr, grp_start, n_groups, ent_dst, hq, L, out);
+-    else native_down_multi_kernel<TD, true><<<grid, 256, 0, s>>>(grp_ptr, grp_start, n_groups, ent_dst, hq, L, out);
++    else {
++        if constexpr (TD == 20) {
++            static const int sm80_down_st = [] { const char* v = std::getenv("STRATA_SM80_DOWN_STAGED"); return v ? std::atoi(v) : 0; }();
++            if (sm80_down_st > 0 && L.n_ff == 640 && L.d_row == 360) {
++                if (sm80_down_st == 2)
++                    sm80_down_iq4nl_staged_ed_kernel<<<grid, 256, 0, s>>>(grp_ptr, grp_start, n_groups, ent_dst, hq, L, out);
++                else
++                    sm80_down_iq4nl_staged_kernel<<<grid, 256, 0, s>>>(grp_ptr, grp_start, n_groups, ent_dst, hq, L, out);
++                return;
++            }
++        }
++        native_down_multi_kernel<TD, true><<<grid, 256, 0, s>>>(grp_ptr, grp_start, n_groups, ent_dst, hq, L, out);
++    }
+ }
+ // ---------------------------------------------------------------- STRATA_DOWN_WS: the decode down projection, staged
+ // (opt-in, default off; cc 6.0 only).  native_down_multi_kernel's IQ4_NL (K 40, n_ff 640) and Q2_0 (K 20) rows read each
+@@ -6615,7 +7773,7 @@
+ #else
+     const bool gs_layout = true;
+ #endif
+-    if (gs_layout && !nib_layout(L) && g_exp_phase == 0 && !v1 && gu_swiglu_on() && !(expdec_mode() && !g_old_kernels && expdec_gu_ok(L))) {
++    if (gs_layout && !nib_layout(L) && (g_exp_phase == 0 || g_exp_phase == 1) && !v1 && gu_swiglu_on() && !(expdec_mode() && !g_old_kernels && expdec_gu_ok(L))) {
+         switch (L.gu_type) {
+ #define STRATA_GS(T) case T: gs_done = launch_gu_swiglu<T>(L, gy, s, grp_ptr, grp_start, n_groups, ent_tok, X, hq); break;
+             STRATA_GU_FMTS(STRATA_GS)

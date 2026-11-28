@@ -1,0 +1,27 @@
+[Unit]
+Description=Strata Qwen3.8-Flash-Next IQ3_S Inference Server (CMP 170HX sm_80)
+After=network-online.target 170tune-persist.service
+Wants=network-online.target
+
+[Service]
+Type=simple
+User=strata
+WorkingDirectory=/opt/strata
+# Lock persistence mode, 250 W power limit, 1695 MHz SM ceiling, and CPU performance governor
+ExecStartPre=+-/usr/bin/nvidia-smi -pm 1
+ExecStartPre=+-/usr/bin/nvidia-smi -pl 250
+ExecStartPre=+-/usr/bin/nvidia-smi -lgc 1695,1695
+ExecStartPre=+-/usr/bin/cpupower frequency-set -g performance
+ExecStart=/opt/strata/venv/bin/python /opt/strata/Strata-0.2.16/terminal/serve/server.py \
+    --engine strata \
+    --config /opt/strata/strata-iq3_s.json \
+    --port 5000
+Restart=always
+RestartSec=5
+LimitNOFILE=65535
+LimitMEMLOCK=infinity
+StandardOutput=append:/var/log/strata/server-stdout.log
+StandardError=append:/var/log/strata/server-stdout.log
+
+[Install]
+WantedBy=multi-user.target

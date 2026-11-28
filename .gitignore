@@ -1,0 +1,27 @@
+# Model weights, packs, caches, and binary artifacts
+*.gguf
+*.pack
+*.bin
+*.ko
+*.so
+*.o
+*.a
+*.exe
+*.log
+
+# Python & virtual environments
+.venv/
+venv/
+__pycache__/
+*.py[cod]
+
+# Build outputs
+build/
+build-vision/
+dist/
+
+# Local / private configs & OS files
+*.local.json
+.env
+.DS_Store
+Thumbs.db

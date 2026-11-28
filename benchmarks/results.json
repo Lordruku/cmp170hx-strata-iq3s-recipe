@@ -1,0 +1,324 @@
+{
+  "schema_version": "1.1",
+  "metadata": {
+    "title": "NVIDIA CMP 170HX (64 GiB HBM2e, sm_80) + Strata v0.2.16 (0.1.62) + Qwen3.8-Flash-Next IQ3_S Optimization Benchmarks",
+    "date": "2026-11-21",
+    "author": "Dmitrii Alekhin",
+    "model": "ISTA-DASLab/Qwen3.8-Flash-Next-GSQ-RCO-GGUF (IQ3_S, 3.66 bpw, GSQ+RCO 2048-sample calibration)",
+    "model_org_url": "https://huggingface.co/ISTA-DASLab",
+    "engine": "Strata v0.2.16 (engine 0.1.62 + custom sm_80 R1-R5 CUDA & Tensor Core kernels, CUDA 13.0)",
+    "engine_repo": "https://github.com/Niko1221/Strata",
+    "nvidia_driver_version": "610.57.04 (open-gpu-kernel-modules + cmpunlocker + FBPA PLM patch)",
+    "os": "Linux x86_64",
+    "drafter": "Native MTP Q2_0 (--spec 5 --spec-min-p 0.5 --mtp-q4 all --mtp-hnorm stream, draft_vocab=cyrillic 24576 tokens)",
+    "context_tokens": 155648,
+    "kv_precision": "int8",
+    "experts_resident": {
+      "resident": 24576,
+      "total": 24576,
+      "percent": 100.0,
+      "disk_pcie_paging_mb": 0.0
+    },
+    "strata_vision": {
+      "vram_mib": 1351,
+      "startup_seconds": 2.3
+    },
+    "notes": {
+      "think_hi_eos": "High-effort <think> run reached natural EOS at ~238 tokens in 1,077.5 ms (220.9 tok/s, 12.39 ms/window) within the 256-token cap.",
+      "python_variance": "Stock 0.1.62 Python spanned 160.0-179.0 tok/s due to greedy MTP draft acceptance variance across runs; R1-R3 settled at 159.7-160.5 and R4 tightened to 173.4-175.2 tok/s."
+    }
+  },
+  "hardware": {
+    "gpu": "NVIDIA CMP 170HX (GA100 Ampere, sm_80, 70 SM)",
+    "vram_gib": 64,
+    "vram_type": "HBM2e",
+    "hbm_stock": {
+      "ndiv": 64,
+      "clock_mhz": 1728,
+      "mem_probe_gbps": 1700.8,
+      "latency_ns": 248.69
+    },
+    "hbm_tuned": {
+      "ndiv": 70,
+      "clock_mhz": 1890,
+      "mem_probe_gbps": 1857.9,
+      "delta_gbps": 157.1,
+      "delta_pct": 9.24,
+      "latency_ns": 243.05,
+      "qualification": "170tune mclk-gate 70 4 (4/4 sweeps 61,376 MiB + 17,856 GEMM compute_check, 0 bad elements, 0 ECC/Xid errors)"
+    },
+    "power_limit_w": 250,
+    "measured_power_w": 249.5,
+    "sm_clock_lock_mhz": 1695,
+    "vf_offset_mhz": 200,
+    "effective_sm_clock_mhz": [1665, 1680],
+    "cpu": "Intel Xeon E5-2680 v4 (14C/28T, governor=performance)",
+    "ram_gib": 32,
+    "ram_rss_gib": [7.9, 8.1],
+    "ram_baseline_rss_gib": 22.8,
+    "ram_baseline_swap_gib": 5.1,
+    "pcie": "PCIe 2.0 x16",
+    "nvme": "256 GB NVMe SSD (PLE direct I/O)"
+  },
+  "progression": [
+    {
+      "id": "baseline_01591",
+      "label": "Baseline (0.1.59.1)",
+      "notes": "262K context, 91.4% experts resident (22,472/24,576), projection vector enabled (cvec=1), stock HBM2e NDIV=64",
+      "c_code_toks": 131.9,
+      "c_code_range": [131.9, 131.9],
+      "py_code_toks": 134.9,
+      "py_code_range": [134.9, 134.9],
+      "ru_text_toks": 118.8,
+      "ru_text_range": [118.8, 118.8],
+      "think_hi_toks": 136.4,
+      "hbm_gbps": 1700.8,
+      "experts_pct": 91.4,
+      "free_vram_mib": 6481,
+      "free_vram_mib_range": [6481, 6481],
+      "power_w": 250.0,
+      "power_w_range": [250.0, 250.0]
+    },
+    {
+      "id": "stock_0162",
+      "label": "Stock 0.1.62",
+      "notes": "152K int8 KV, 100% experts resident (24,576/24,576), cvec=0, MTP --spec 4, stock HBM2e NDIV=64",
+      "c_code_toks": 176.6,
+      "c_code_range": [167.5, 176.6],
+      "py_code_toks": 179.0,
+      "py_code_range": [160.0, 179.0],
+      "ru_text_toks": 163.1,
+      "ru_text_range": [162.6, 163.1],
+      "think_hi_toks": 165.3,
+      "hbm_gbps": 1700.8,
+      "experts_pct": 100.0,
+      "free_vram_mib": 6377,
+      "free_vram_mib_range": [6211, 6377],
+      "power_w": 249.0,
+      "power_w_range": [249.0, 249.0]
+    },
+    {
+      "id": "sm80_r1_r3",
+      "label": "sm_80 R1-R3 (NDIV=64)",
+      "notes": "Custom DOWN_STAGED=2, GR_UP8=2, MMVF_AUX=1, 0.1.62 fusions (LFUSE/QFUSE/GR_V3), stock HBM2e NDIV=64",
+      "c_code_toks": 177.0,
+      "c_code_range": [176.9, 177.0],
+      "py_code_toks": 160.5,
+      "py_code_range": [159.7, 160.5],
+      "ru_text_toks": 164.9,
+      "ru_text_range": [163.2, 164.9],
+      "think_hi_toks": 187.4,
+      "hbm_gbps": 1700.8,
+      "experts_pct": 100.0,
+      "free_vram_mib": 5883,
+      "free_vram_mib_range": [5659, 5883],
+      "power_w": 246.0,
+      "power_w_range": [238.0, 246.0]
+    },
+    {
+      "id": "sm80_r4_ndiv70",
+      "label": "sm_80 R4 + NDIV=70",
+      "notes": "Added GU_FAST=2, zero-spill DOWN_STAGED=2 & GR_UP8=2, 70-SM 1-wave GR_V3_PF=133, HBM2e 1890 MHz",
+      "c_code_toks": 189.4,
+      "c_code_range": [189.3, 189.4],
+      "py_code_toks": 175.2,
+      "py_code_range": [173.4, 175.2],
+      "ru_text_toks": 178.9,
+      "ru_text_range": [178.8, 178.9],
+      "think_hi_toks": 198.2,
+      "hbm_gbps": 1857.9,
+      "experts_pct": 100.0,
+      "free_vram_mib": 5909,
+      "free_vram_mib_range": [5909, 5909],
+      "power_w": 244.0,
+      "power_w_range": [244.0, 244.0]
+    },
+    {
+      "id": "sm80_r5_tc_spec5",
+      "label": "R5 Tensor Cores + --spec 5",
+      "notes": "Production: GR_MMA=3 (bf16 mma HC6) + Q6_MMA=3 (int8 mma Q6_K; Q6_PACKED=0 frees +497 MiB, net +478 MiB vs R4) + --spec 5 + NDIV=70",
+      "c_code_toks": 201.7,
+      "c_code_range": [201.1, 201.7],
+      "c_code_fixed_t4_toks": 210.9,
+      "py_code_toks": 185.4,
+      "py_code_range": [181.1, 185.4],
+      "ru_text_toks": 202.4,
+      "ru_text_range": [193.2, 202.4],
+      "think_hi_toks": 220.9,
+      "think_hi_total_ms": 1077.5,
+      "think_hi_verify_ms_per_window": 12.39,
+      "hbm_gbps": 1857.9,
+      "experts_pct": 100.0,
+      "free_vram_mib": 6387,
+      "free_vram_gib": 6.24,
+      "free_vram_mib_delta_vs_r4": 478,
+      "q6_packed_reclaimed_mib": 497,
+      "co_resident_headroom_gib": 2.64,
+      "power_w": 249.5,
+      "power_w_range": [249.5, 249.5]
+    }
+  ],
+  "ablations": {
+    "drafter_mtp_vs_dflash2": {
+      "conditions": "152K int8 KV, 100% resident experts, identical control setting (cvec=1); 3 DFlash2 configs vs native MTP Q2_0",
+      "mtp_spec4": {
+        "c_code": 173.5,
+        "py_code": 156.8,
+        "ru_text": 152.7,
+        "think_hi": 155.2,
+        "prefill_7k": 3804,
+        "decode_7k": 153.9
+      },
+      "dflash2_spec6_conf035": {
+        "c_code": 162.8,
+        "py_code": 148.8,
+        "ru_text": 122.5,
+        "think_hi": 144.0,
+        "prefill_7k": 3728,
+        "decode_7k": 147.1
+      },
+      "dflash2_native_head": {
+        "c_code": 156.1,
+        "py_code": 153.9,
+        "ru_text": 117.2,
+        "think_hi": 137.7,
+        "decode_7k": 146.3
+      },
+      "dflash2_spec8_conf070": {
+        "c_code": 167.7,
+        "py_code": 149.5,
+        "ru_text": 120.8,
+        "think_hi": 140.8,
+        "decode_7k": 147.8
+      }
+    },
+    "projection_vector_ablation": {
+      "flag": "experimental_speed_projection",
+      "disabled_gain_pct": [10.1, 18.1],
+      "enabled_drop_pct": [-15.3, -9.2],
+      "code_ppl_impact": "+15% code PPL regression when enabled",
+      "mtp_acceptance_pct": {
+        "enabled": [64.3, 71.7],
+        "disabled": [75.7, 80.9]
+      },
+      "throughput_toks": {
+        "py_code": {"enabled": 146.3, "disabled": 170.6, "disabled_gain_pct": 16.6},
+        "ru_text": {"enabled": 138.1, "disabled": 163.1, "disabled_gain_pct": 18.1},
+        "think_hi": {"enabled": 144.3, "disabled": 165.3, "disabled_gain_pct": 14.6},
+        "decode_7k": {"enabled": 148.1, "disabled": 163.1, "disabled_gain_pct": 10.1}
+      }
+    },
+    "kv_cache_int8_vs_k8v4": {
+      "int8_free_vram_mib": 6339,
+      "k8v4_free_vram_mib": 7039,
+      "int8_prefill_7k_toks": 3885,
+      "k8v4_prefill_7k_toks": 3467,
+      "k8v4_prefill_delta_pct": -10.76,
+      "int8_think_toks": 155.2,
+      "k8v4_think_toks": 149.7
+    },
+    "ple_io_direct_vs_mmap": {
+      "direct_prefill_7k_toks": 3885,
+      "mmap_prefill_7k_toks": 1478.8,
+      "mmap_delta_pct": -61.94
+    }
+  },
+  "custom_kernels_r1_r5": [
+    {
+      "stage": "R5",
+      "flag": "STRATA_SM80_GR_MMA=3",
+      "file": "fused_gr.cu",
+      "kernel": "sm80_gr_norm_bf16 + sm80_gr_down_mma_v2 + sm80_gr_up_mma",
+      "impact": "-0.89 ms/window @ T=4 (-1.64 ms @ T=6), +13.3 tok/s",
+      "parity": "0 differing (gr_v3_screen)",
+      "notes": "Takes precedence over STRATA_SM80_GR_UP8=2 for T=1..8."
+    },
+    {
+      "stage": "R5",
+      "flag": "STRATA_SM80_Q6_MMA=3 + STRATA_Q6_PACKED=0",
+      "file": "native_mmvq.cu",
+      "kernel": "sm80_q6_k_mma_v3_kernel (int8 mma.sync.aligned.m8n8k16)",
+      "impact": "-0.50 ms/window (+7.4 tok/s), +497 MiB reclaimed from Q6_PACKED (net +478 MiB vs R4), 1.46-1.78x output head",
+      "parity": "max_abs/rms = 6.1e-7"
+    },
+    {
+      "stage": "R4",
+      "flag": "STRATA_SM80_GU_FAST=2",
+      "file": "iq_kernels.cu",
+      "kernel": "sm80_gu_swiglu_iq3s_fast512_kernel<false>",
+      "impact": "-0.60 ms/window (96.5 -> 83.9 us/layer @ T=4)",
+      "parity": "100% bit-exact"
+    },
+    {
+      "stage": "R2+R4",
+      "flag": "STRATA_SM80_DOWN_STAGED=2",
+      "file": "iq_kernels.cu",
+      "kernel": "sm80_down_iq4nl_staged_ed_kernel (16B cp.async, REG:63 STACK:0)",
+      "impact": "-0.32..-0.36 ms/window (+3..+7 tok/s)",
+      "parity": "100% bit-exact"
+    },
+    {
+      "stage": "R3+R4",
+      "flag": "STRATA_SM80_GR_UP8=2 (paired with upstream STRATA_GR_V3_PF=133)",
+      "file": "fused_gr.cu",
+      "kernel": "8t/row gr_up (REG:80 STACK:0) + upstream 70-SM 1-wave RB=true gr_down_v3",
+      "impact": "-0.75..-0.84 ms/window (38.91 -> 33.36 us @ T=4)",
+      "parity": "100% bit-exact"
+    },
+    {
+      "stage": "R3+R4",
+      "flag": "STRATA_SM80_MMVF_AUX=1",
+      "file": "native_bf16.cu",
+      "kernel": "sm80_bf16_f32_mmvf_multi_aux_kernel<2..8> (513 blocks)",
+      "impact": "-0.13..-0.65 ms/window (-96..-192 kernel launches/window)",
+      "parity": "100% bit-exact"
+    }
+  ],
+  "negative_results": [
+    {
+      "flag": "gr_up_v3_q32_kernel / STRATA_HC_PERSIST=2",
+      "delta": "+0.66..+0.85 ms/window slower",
+      "root_cause": "70-SM tail wave quantization (80 blocks on 70 SMs = 70 + 10; 60 SMs sit idle during wave 2 / grid_sync)."
+    },
+    {
+      "flag": "STRATA_SM80_GU_STAGED=1/2/3 & STRATA_SM80_GU_ED=1",
+      "delta": "+0.05..+0.37 ms/window slower",
+      "root_cause": "GA100's 40 MB L2 cache (~5 TB/s) already holds X (11 KB) and iq3s_grid (4 KB); staging 70.4 KB gate+up weights through smem + 2x __syncthreads() loses to direct L1/L2."
+    },
+    {
+      "flag": "STRATA_SM80_GR_UP8=3 (PF_PRO) & STRATA_GR_V3_PF=3",
+      "delta": "+0.35..+0.51 ms/window slower",
+      "root_cause": "Exceeding 64 regs/thread register budget (20-40 hoisted regs) drops SM occupancy from 4 -> 1-2 blocks/SM."
+    },
+    {
+      "flag": "STRATA_HC_REQ8=1 / STRATA_HC_Q8=1",
+      "delta": "-10% to -18% slower",
+      "root_cause": "dot8q unpacks int8->float scalar-by-scalar without hardware dp4a, burning more ALU cycles than reading BF16."
+    },
+    {
+      "flag": "STRATA_EXPDEC* & STRATA_SM80_MMVF_AUX=2",
+      "delta": "+0.32 ms / +0.7..+1.2 ms slower",
+      "root_cause": "STRATA_GU_SWIGLU=1 bypasses expdec_gu while expdec_d20 still issues 2-byte global IQ4_NL reads; MMVF_AUX=2 (40 KB smem + 1 ULP drift) loses to zero-smem bit-exact MMVF_AUX=1."
+    },
+    {
+      "flag": "STRATA_GR_V3_QFUSE=1/2, STRATA_MMVF_ROWS, STRATA_SH_STREAM, STRATA_FUSE_HEAD_GR",
+      "delta": "+0.07..+0.46 ms/window slower / logit corruption",
+      "root_cause": "STRATA_QIL=1 already requires interleaved xil_, gr_q8_tail __threadfence() + atomics stall gr_up, SH_STREAM adds 96 contending event pairs across 70 SMs, and FUSE_HEAD_GR corrupts logits on CUDA."
+    },
+    {
+      "flag": "DFlash2 drafter (3 configs, q4_0-selq4.pack)",
+      "delta": "-10% to -23.3% slower on RU & <think>",
+      "root_cause": "Native MTP Q2_0 with Cyrillic draft vocab hits 80-88.6% acceptance at ~1.00 ms/window, beating all 3 DFlash2 configs across every suite."
+    },
+    {
+      "flag": "--kv k8v4 & --ple-io mmap",
+      "delta": "-10.8% prefill (k8v4) / -61.9% prefill (mmap)",
+      "root_cause": "At 152K on 64 GiB HBM2e, lossless int8 KV fits with 6.24 GiB (6,387 MiB) free; direct PLE I/O outperforms mmap 2.6x on 7K prefill."
+    },
+    {
+      "flag": "experimental_speed_projection=1 (cvec=1)",
+      "delta": "+15% code PPL regression & -9.2% to -15.3% MTP throughput when enabled",
+      "root_cause": "Disabling cvec preserves code quality and raises MTP acceptance from 64.3-71.7% to 75.7-80.9% (+10.1% to +18.1% tok/s)."
+    }
+  ]
+}
